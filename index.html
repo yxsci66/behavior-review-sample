@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>工单板 · 发布验收样本</title>
+  <style>
+    * { box-sizing: border-box; }
+    :root { font: 16px/1.55 system-ui, sans-serif; color: #192a25; background: #f0f4f0; }
+    body { margin: 0; }
+    main { max-width: 960px; margin: auto; padding: 32px 18px; }
+    header, section { background: white; padding: 20px; border: 1px solid #ccd9cf; border-radius: 12px; margin-bottom: 14px; }
+    h1 { margin: 0 0 8px; font-size: clamp(26px, 6vw, 44px); }
+    p { margin: 8px 0; }
+    a { color: #145645; text-underline-offset: 3px; }
+    nav, .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .row { justify-content: space-between; }
+    label { display: grid; gap: 4px; }
+    input, select, textarea, button { font: inherit; }
+    input, select, textarea, button { border-radius: 6px; border: 1px solid #9fb4a9; background: white; padding: 7px 10px; color: inherit; }
+    button { cursor: pointer; }
+    button[disabled] { cursor: default; opacity: .55; }
+    button.primary { background: #145645; color: white; }
+    :focus-visible { outline: 3px solid #cb7c0c; outline-offset: 2px; }
+    .table { overflow: auto; }
+    table { width: 100%; border-collapse: collapse; margin: 12px 0; }
+    th, td { text-align: left; padding: 9px 6px; border-bottom: 1px solid #dce5df; }
+    td:last-child { white-space: nowrap; }
+    dialog { max-width: min(460px, calc(100vw - 24px)); width: 100%; border: 1px solid #9fb4a9; border-radius: 10px; padding: 20px; }
+    dialog::backdrop { background: #152e2699; }
+    dialog h2 { margin-top: 0; }
+    dialog label { margin-bottom: 12px; }
+    #notice { min-height: 26px; }
+    @media (max-width: 600px) { main { padding: 12px; } header, section { padding: 14px; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="row"><h1>工单板</h1><strong id="edition"></strong></div>
+    <p>搜索、处理和追踪示例工单。所有数据保存在浏览器。</p>
+    <nav aria-label="样本版本"><a href="?version=baseline">基线版</a><a href="?version=candidate">候选版</a></nav>
+  </header>
+  <section aria-label="工单列表">
+    <div class="row">
+      <label>搜索标题<input id="query" type="search" placeholder="例如：导航" maxlength="80"></label>
+      <label>状态<select id="filter"><option value="">全部</option><option>待处理</option><option>进行中</option><option>已完成</option></select></label>
+      <label>排序<select id="sort"><option value="new">最近创建</option><option value="old">最早创建</option></select></label>
+      <button id="create" type="button" class="primary">新建工单</button>
+    </div>
+    <div class="table"><table>
+      <thead><tr><th scope="col">编号</th><th scope="col">标题</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
+      <tbody id="tickets"></tbody>
+    </table></div>
+    <div class="row">
+      <p id="count"></p>
+      <nav aria-label="翻页"><button id="previous" type="button">上一页</button><button id="next" type="button">下一页</button></nav>
+      <button id="reset" type="button">重置样本</button>
+    </div>
+    <p id="notice" role="status"></p>
+  </section>
+</main>
+<dialog id="editor" aria-labelledby="editor-title">
+  <form id="ticket-form">
+    <h2 id="editor-title"></h2>
+    <label>工单标题<input id="title" required maxlength="60"></label>
+    <label>状态<select id="state"><option>待处理</option><option>进行中</option><option>已完成</option></select></label>
+    <label>说明<textarea id="notes" rows="3" maxlength="300"></textarea></label>
+    <div class="row"><button type="button" id="cancel-edit">取消</button><button type="submit" class="primary">保存工单</button></div>
+  </form>
+</dialog>
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-copy"></p>
+    <div class="row"><button value="cancel" autofocus>取消</button><button value="confirm" class="primary">确认</button></div>
+  </form>
+</dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const candidate = new URLSearchParams(location.search).get('version') === 'candidate';
+const storage = `review-sample-v1:${candidate ? 'candidate' : 'baseline'}:`;
+const initial = [
+  ['检查导航文案', '待处理'], ['核对空状态', '已完成'], ['调整页脚链接', '进行中'],
+  ['复核搜索提示', '待处理'], ['更新确认弹窗', '已完成'], ['补充移动端说明', '进行中']
+].map(([title, state], i) => ({ id: i + 1, title, state, notes: '' }));
+function read(key, fallback) {
+  try { return JSON.parse(localStorage.getItem(storage + key)) ?? fallback; }
+  catch { return fallback; }
+}
+function write(key, value) { localStorage.setItem(storage + key, JSON.stringify(value)); }
+let records = read('tickets', initial);
+let page = 1;
+let editing = null;
+let confirmAction = null;
+const size = 4;
+const query = $('query');
+const filter = $('filter');
+const sort = $('sort');
+const editor = $('editor');
+const confirm = $('confirm');
+$('edition').textContent = candidate ? '候选版' : '基线版';
+filter.value = candidate ? read('filter', '') : '';
+function notify(message) { $('notice').textContent = message; }
+function node(tag, text) {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  return el;
+}
+function action(label, click) {
+  const el = node('button', label);
+  el.type = 'button';
+  el.addEventListener('click', click);
+  return el;
+}
+function render() {
+  const search = query.value.trim().toLowerCase();
+  const matches = records.filter(row => (!filter.value || row.state === filter.value) &&
+    row.title.toLowerCase().includes(search));
+  matches.sort((a, b) => sort.value === 'old' ? a.id - b.id : b.id - a.id);
+  const pages = Math.max(1, Math.ceil(matches.length / size));
+  page = Math.min(page, pages);
+  const rows = matches.slice((page - 1) * size, page * size).map(ticket => {
+    const tr = document.createElement('tr');
+    tr.append(node('td', String(ticket.id)), node('td', ticket.title), node('td', ticket.state));
+    const controls = document.createElement('td');
+    controls.append(action('查看 / 编辑', () => openEditor(ticket)), ' ',
+      action('删除', () => ask('删除工单', `删除「${ticket.title}」？`, () => {
+        save(records.filter(row => row.id !== ticket.id), '工单已删除。');
+      })));
+    tr.append(controls);
+    return tr;
+  });
+  if (!rows.length) {
+    const empty = document.createElement('tr');
+    const cell = node('td', '没有匹配的工单');
+    cell.colSpan = 4;
+    empty.append(cell);
+    rows.push(empty);
+  }
+  $('tickets').replaceChildren(...rows);
+  $('count').textContent = `共 ${matches.length} 条 · 第 ${page} / ${pages} 页`;
+  $('previous').disabled = page <= 1;
+  $('next').disabled = page >= pages;
+}
+function save(next, message) {
+  try { write('tickets', next); }
+  catch { notify('浏览器存储不可用。工单未保存。'); return false; }
+  records = next;
+  render();
+  notify(message);
+  return true;
+}
+function openEditor(ticket) {
+  editing = ticket?.id ?? null;
+  $('editor-title').textContent = ticket ? `工单 #${ticket.id}` : '新建工单';
+  $('title').setCustomValidity('');
+  $('title').value = ticket?.title ?? '';
+  $('state').value = ticket?.state ?? '待处理';
+  $('notes').value = ticket?.notes ?? '';
+  editor.showModal();
+  $('title').focus();
+}
+function ask(title, details, onConfirm) {
+  $('confirm-title').textContent = title;
+  $('confirm-copy').textContent = details;
+  confirmAction = onConfirm;
+  confirm.returnValue = 'cancel';
+  confirm.showModal();
+}
+confirm.addEventListener('close', () => {
+  const run = confirmAction;
+  confirmAction = null;
+  if (confirm.returnValue === 'confirm') run?.();
+});
+$('ticket-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const title = $('title').value.trim();
+  if (!title) {
+    $('title').setCustomValidity('请输入工单标题。');
+    $('title').reportValidity();
+    return;
+  }
+  const value = { id: editing ?? Math.max(0, ...records.map(row => row.id)) + 1,
+    title, state: $('state').value, notes: $('notes').value.trim() };
+  const next = editing === null ? [...records, value] : records.map(row => row.id === editing ? value : row);
+  if (save(next, '工单已保存。')) editor.close();
+});
+$('title').addEventListener('input', () => $('title').setCustomValidity(''));
+$('cancel-edit').addEventListener('click', () => editor.close());
+$('create').addEventListener('click', () => openEditor());
+$('reset').addEventListener('click', () => ask('重置样本', '恢复当前版本的六条示例工单？', () => {
+  if (!save(initial, '样本已重置。')) return;
+  query.value = filter.value = '';
+  sort.value = 'new';
+  page = 1;
+  if (candidate) write('filter', '');
+  render();
+}));
+query.addEventListener('input', () => { page = 1; render(); });
+filter.addEventListener('change', () => {
+  if (candidate) {
+    try { write('filter', filter.value); } catch { notify('浏览器存储不可用。筛选条件无法保留。'); }
+  }
+  page = 1;
+  render();
+});
+sort.addEventListener('change', () => { page = 1; render(); });
+$('previous').addEventListener('click', () => { page--; render(); });
+$('next').addEventListener('click', () => { page++; render(); });
+render();
+</script>
+</body>
+</html>
