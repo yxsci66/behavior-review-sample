@@ -254,6 +254,17 @@
     .form-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
     .dialog-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
     .form-error { color: #b02032; font-size: 14px; }
+    #batch-dialog:has(#batch-preview:not([hidden])) { width: min(580px, calc(100% - 32px)); }
+    #batch-summary { margin-bottom: 8px; font-weight: 650; }
+    #batch-rows {
+      display: grid; gap: 1px; max-height: min(280px, 36dvh); margin: 0 0 16px;
+      padding: 0; border: 1px solid var(--line); border-radius: 8px;
+      background: var(--line); list-style: none; overflow: auto;
+    }
+    #batch-rows li { display: grid; gap: 4px; padding: 10px 12px; background: #fff; overflow-wrap: anywhere; }
+    .batch-ticket-code { margin-right: 8px; font-weight: 650; white-space: nowrap; }
+    .batch-transition { color: var(--muted); font-size: 14px; }
+    .batch-unchanged { margin-left: 10px; }
     #ticket-details dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 12px 20px; margin: 0; }
     #ticket-details dt { color: var(--muted); }
     #ticket-details dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -468,10 +479,15 @@
       <h2 id="batch-title"></h2>
       <p id="batch-copy"></p>
       <label class="field"><span id="batch-label"></span><select id="batch-value"></select></label>
+      <section id="batch-preview" aria-label="变更预览" hidden>
+        <p id="batch-summary" role="status"></p>
+        <ul id="batch-rows" role="list" aria-label="已选工单" tabindex="0"></ul>
+        <p class="form-error" id="batch-stale" role="alert" hidden>工单数据已刷新，请关闭后重新打开批量操作。</p>
+      </section>
       <p class="form-error" id="batch-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button class="button" type="button" data-close="batch-dialog">取消</button>
-        <button class="button primary" type="submit">应用更改</button>
+        <button class="button primary" id="batch-submit" type="submit">应用更改</button>
       </div>
     </form>
   </dialog>
@@ -577,6 +593,7 @@
     let editingRevision = '';
     let confirmAction = null;
     let batchField = null;
+    let batchPreview = null;
     let menuTrigger = null;
     const menu = $('menu');
     const list = $('list-scroll');
@@ -749,6 +766,7 @@
         hideNotice();
       }
       data = incoming;
+      if (batchDialog.open && batchPreview) invalidateBatchPreview();
     }
     function updateFilter(key, value) {
       view[key] = value;
@@ -953,6 +971,31 @@
         commit(rows, archived ? '工单已归档' : '工单已恢复', { removeSelection: [ticket.id] });
       }
     }
+    function invalidateBatchPreview() {
+      if (batchPreview.stale) return;
+      const byId = new Map(data.tickets.map(ticket => [ticket.id, ticket]));
+      const valid = view.selected.size === batchPreview.tickets.length && batchPreview.tickets.every(ticket =>
+        view.selected.has(ticket.id) && JSON.stringify(ticket) === JSON.stringify(byId.get(ticket.id)));
+      if (valid) return;
+      batchPreview.stale = true;
+      $('batch-stale').hidden = false;
+      $('batch-submit').disabled = true;
+    }
+    function paintBatchPreview() {
+      if (batchPreview.stale) return;
+      const value = $('batch-value').value;
+      const target = value || '未指派';
+      const tickets = batchPreview.tickets;
+      const count = tickets.filter(ticket => ticket[batchField] !== value).length;
+      $('batch-summary').textContent = '将更新 ' + count + ' 张工单，已选 ' + tickets.length + ' 张（含其他页）。';
+      $('batch-submit').disabled = count === 0;
+      $('batch-rows').innerHTML = tickets.map(ticket => {
+        const current = ticket[batchField] || '未指派';
+        const unchanged = ticket[batchField] === value ? '<span class="batch-unchanged">无需变更</span>' : '';
+        return '<li><span><span class="batch-ticket-code">' + code(ticket) + '</span>' + esc(ticket.title) + '</span>' +
+          '<span class="batch-transition">' + esc(current) + ' → ' + esc(target) + unchanged + '</span></li>';
+      }).join('');
+    }
     function openBatch(field) {
       batchField = field;
       const changingState = field === 'state';
@@ -961,23 +1004,49 @@
       $('batch-copy').textContent = '将更新已选的 ' + view.selected.size + ' 张工单（含其他页的选择）。';
       $('batch-error').hidden = true;
       setOptions($('batch-value'), changingState ? stateOptions : ownerOptions);
+      if (candidate) {
+        batchPreview = { tickets: data.tickets.filter(ticket => view.selected.has(ticket.id)), stale: false };
+        $('batch-copy').hidden = true;
+        $('batch-preview').hidden = false;
+        $('batch-stale').hidden = true;
+        $('batch-submit').textContent = '确认更新';
+        paintBatchPreview();
+        $('batch-rows').scrollTop = 0;
+      }
       showDialog(batchDialog);
       $('batch-value').focus();
     }
+    $('batch-value').addEventListener('change', () => {
+      if (batchPreview) paintBatchPreview();
+    });
     $('batch-form').addEventListener('submit', event => {
       event.preventDefault();
-      const ids = view.selected;
+      const value = $('batch-value').value;
+      let ids = view.selected;
+      if (candidate) {
+        if (!batchDialog.open || !batchPreview) return;
+        adoptIncoming(persisted());
+        if (batchPreview.stale) {
+          render();
+          return;
+        }
+        ids = new Set(batchPreview.tickets.filter(ticket => ticket[batchField] !== value).map(ticket => ticket.id));
+        if (!ids.size) return;
+      }
       if (!ids.size) {
         $('batch-error').textContent = '工单数据已刷新，请重新选择工单。';
         $('batch-error').hidden = false;
         return;
       }
-      const value = $('batch-value').value;
       const updated = stamp();
       const rows = data.tickets.map(row => ids.has(row.id) ? { ...row, [batchField]: value, updated } : row);
       if (commit(rows, '已更新 ' + ids.size + ' 张工单', { formError: $('batch-error') })) batchDialog.close();
     });
-    batchDialog.addEventListener('close', () => returnDialogFocus(batchDialog));
+    batchDialog.addEventListener('close', () => {
+      if (batchDialog.open) return;
+      batchPreview = null;
+      returnDialogFocus(batchDialog);
+    });
 
     function menuButton(label, run, options = {}) {
       const button = document.createElement('button');
